@@ -82,8 +82,13 @@ elif [ ${#GAME_EXES[@]} -gt 0 ]; then
 fi
 
 if [ -z "$TARGET_EXE" ]; then
-  # Auto-search for any .exe in game/ directory
-  TARGET_EXE=$(ls "$GAMEDIR/game"/*.exe 2>/dev/null | head -n 1 | xargs -n1 basename 2>/dev/null)
+  # Auto-search for any .exe in game/ directory (safe with spaces in filenames)
+  for exe_path in "$GAMEDIR/game"/*.exe; do
+    if [ -f "$exe_path" ]; then
+      TARGET_EXE="$(basename "$exe_path")"
+      break
+    fi
+  done
 fi
 
 if [ -z "$TARGET_EXE" ]; then
@@ -114,8 +119,18 @@ echo "Architecture: $(uname -m)"
 echo "=================================================================="
 
 # --- Process Cleanup Trap ---
+SWAY_FOCUS_PID=""
+GPTOKEYB_SEAT_PID=""
+
 cleanup() {
   echo "[INFO] Cleaning up runtime and input mapper..."
+  [ -n "$SWAY_FOCUS_PID" ] && kill "$SWAY_FOCUS_PID" 2>/dev/null || true
+  [ -n "$GPTOKEYB_SEAT_PID" ] && kill "$GPTOKEYB_SEAT_PID" 2>/dev/null || true
+
+  if command -v wineserver >/dev/null 2>&1; then
+    wineserver -k 2>/dev/null || true
+  fi
+
   $ESUDO killall -9 gptokeyb 2>/dev/null || true
   $ESUDO killall -9 box64 2>/dev/null || true
   $ESUDO killall -9 wine 2>/dev/null || true
@@ -140,7 +155,7 @@ fi
 # --- System Compatibility Patches & Mounts ---
 # 1. Enforce 64-bit WoW64 mode by masking i386-unix
 mkdir -p /storage/empty_dir
-grep -q '/usr/lib/wine/i386-unix' /proc/mounts || mount --bind /storage/empty_dir /usr/lib/wine/i386-unix 2>/dev/null || true
+grep -q '/usr/lib/wine/i386-unix' /proc/mounts || $ESUDO mount --bind /storage/empty_dir /usr/lib/wine/i386-unix 2>/dev/null || true
 
 # 2. Patch winewayland to prevent clipboard SIGILL crash under Box64
 mkdir -p /storage/eruwine-lib
@@ -148,16 +163,16 @@ if [ ! -f /storage/eruwine-lib/winewayland.so ]; then
   sed 's/zwlr_data_control_manager_v1/xwlr_data_control_manager_v1/g' /usr/lib/wine/x86_64-unix/winewayland.so > /storage/eruwine-lib/winewayland.so
   chmod +x /storage/eruwine-lib/winewayland.so
 fi
-grep -q '/usr/lib/wine/x86_64-unix/winewayland.so' /proc/mounts || mount --bind /storage/eruwine-lib/winewayland.so /usr/lib/wine/x86_64-unix/winewayland.so 2>/dev/null || true
+grep -q '/usr/lib/wine/x86_64-unix/winewayland.so' /proc/mounts || $ESUDO mount --bind /storage/eruwine-lib/winewayland.so /usr/lib/wine/x86_64-unix/winewayland.so 2>/dev/null || true
 
 # 3. Patch win32u to prevent zombie user_lock deadlock on thread termination under Box64
 if [ -f /storage/eruwine-lib/win32u.so ]; then
-  grep -q '/usr/lib/wine/x86_64-unix/win32u.so' /proc/mounts || mount --bind /storage/eruwine-lib/win32u.so /usr/lib/wine/x86_64-unix/win32u.so 2>/dev/null || true
+  grep -q '/usr/lib/wine/x86_64-unix/win32u.so' /proc/mounts || $ESUDO mount --bind /storage/eruwine-lib/win32u.so /usr/lib/wine/x86_64-unix/win32u.so 2>/dev/null || true
 fi
 
 # 4. Patch libxkbregistry to fix XML DTD off-by-one parser bug
 if [ -f /storage/eruwine-lib/libxkbregistry.so.0 ]; then
-  grep -q '/usr/lib/libxkbregistry.so.0' /proc/mounts || mount --bind /storage/eruwine-lib/libxkbregistry.so.0 /usr/lib/libxkbregistry.so.0 2>/dev/null || true
+  grep -q '/usr/lib/libxkbregistry.so.0' /proc/mounts || $ESUDO mount --bind /storage/eruwine-lib/libxkbregistry.so.0 /usr/lib/libxkbregistry.so.0 2>/dev/null || true
 fi
 
 # --- Environment & Library Search Paths ---
@@ -215,7 +230,7 @@ fi
 
 mkdir -p "$WINEPREFIX/dosdevices"
 rm -f "$WINEPREFIX/dosdevices/z:" 2>/dev/null || true
-[ ! -L "$WINEPREFIX/dosdevices/d:" ] && ln -sf "$GAMEDIR/game" "$WINEPREFIX/dosdevices/d:"
+ln -sfn "$GAMEDIR/game" "$WINEPREFIX/dosdevices/d:"
 
 if [ -d "/usr/lib/wine/i386-windows" ] && [ -d "$WINEPREFIX/drive_c/windows/syswow64" ]; then
   if [ ! -f "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll" ]; then
@@ -224,10 +239,13 @@ if [ -d "/usr/lib/wine/i386-windows" ] && [ -d "$WINEPREFIX/drive_c/windows/sysw
   fi
 fi
 
-# Apply Direct3D & Audio configuration in registry
+# Apply Direct3D & Audio configuration in registry (remove only target sections up to next header)
 if [ -f "$WINEPREFIX/user.reg" ]; then
-  sed -i '/\[Software\\\\Wine\\\\Direct3D\]/,/^$/d' "$WINEPREFIX/user.reg" 2>/dev/null || true
-  sed -i '/\[Software\\\\Wine\\\\Drivers\]/,/^$/d' "$WINEPREFIX/user.reg" 2>/dev/null || true
+  awk '
+    /^\[Software\\\\Wine\\\\(Direct3D|Drivers)\]/ { skip=1; next }
+    /^\[/ { skip=0 }
+    !skip { print }
+  ' "$WINEPREFIX/user.reg" > "$WINEPREFIX/user.reg.tmp" && mv "$WINEPREFIX/user.reg.tmp" "$WINEPREFIX/user.reg"
   
   if [ "$WINE_RENDERER" = "gl" ]; then
     cat << 'EOF' >> "$WINEPREFIX/user.reg"
@@ -251,65 +269,67 @@ EOF
   fi
 fi
 
-# DXVK / WineD3D override handling
+# DXVK / WineD3D override handling (non-destructive via WINEDLLOVERRIDES)
 if [ "$WINE_RENDERER" = "gl" ]; then
-  if [ -f "$GAMEDIR/game/d3d9.dll" ]; then
-    mv "$GAMEDIR/game/d3d9.dll" "$GAMEDIR/game/d3d9.dll.dxvk" 2>/dev/null || true
-  fi
+  export WINEDLLOVERRIDES="d3d9=builtin;$WINEDLLOVERRIDES"
   if [ -f "/usr/lib/wine/i386-windows/d3d9.dll" ] && [ -d "$WINEPREFIX/drive_c/windows/syswow64" ]; then
     cp -f "/usr/lib/wine/i386-windows/d3d9.dll" "$WINEPREFIX/drive_c/windows/syswow64/d3d9.dll" 2>/dev/null || true
   fi
 fi
 
 # --- Sway Fullscreen & Focus Daemon (Automatic Window Resolution) ---
-SWAY_TARGETS=("$TARGET_EXE" "${TARGET_EXE%.exe}" "$GAME_NAME" "${SWAY_FOCUS_TARGETS[@]}")
-(
-  for i in $(seq 1 60); do
-    sleep 0.4
-    FOCUSED=0
-    for target in "${SWAY_TARGETS[@]}"; do
-      if [ -n "$target" ]; then
-        if swaymsg "[app_id=\"$target\"] fullscreen enable" >/dev/null 2>&1; then
-          swaymsg "[app_id=\"$target\"] focus" >/dev/null 2>&1
-          echo "[Sway] Focused app_id=$target at attempt $i"
+if command -v swaymsg >/dev/null 2>&1; then
+  SWAY_TARGETS=("$TARGET_EXE" "${TARGET_EXE%.exe}" "$GAME_NAME" "${SWAY_FOCUS_TARGETS[@]}")
+  (
+    for i in $(seq 1 60); do
+      sleep 0.4
+      FOCUSED=0
+      for target in "${SWAY_TARGETS[@]}"; do
+        if [ -n "$target" ]; then
+          if swaymsg "[app_id=\"$target\"] fullscreen enable" >/dev/null 2>&1; then
+            swaymsg "[app_id=\"$target\"] focus" >/dev/null 2>&1
+            echo "[Sway] Focused app_id=$target at attempt $i"
+            FOCUSED=1
+            break
+          elif swaymsg "[title=\"$target\"] fullscreen enable" >/dev/null 2>&1; then
+            swaymsg "[title=\"$target\"] focus" >/dev/null 2>&1
+            echo "[Sway] Focused title=$target at attempt $i"
+            FOCUSED=1
+            break
+          fi
+        fi
+      done
+      
+      # Automatic Fallback: capture any active Wine window
+      if [ $FOCUSED -eq 0 ]; then
+        if swaymsg '[app_id=".*\.exe"] fullscreen enable' >/dev/null 2>&1; then
+          swaymsg '[app_id=".*\.exe"] focus' >/dev/null 2>&1
+          echo "[Sway] Focused generic Wine window at attempt $i"
           FOCUSED=1
-          break
-        elif swaymsg "[title=\"$target\"] fullscreen enable" >/dev/null 2>&1; then
-          swaymsg "[title=\"$target\"] focus" >/dev/null 2>&1
-          echo "[Sway] Focused title=$target at attempt $i"
+        elif swaymsg '[class="Wine"] fullscreen enable' >/dev/null 2>&1; then
+          swaymsg '[class="Wine"] focus' >/dev/null 2>&1
+          echo "[Sway] Focused Wine class window at attempt $i"
           FOCUSED=1
-          break
         fi
       fi
+
+      [ $FOCUSED -eq 1 ] && break
     done
-    
-    # Automatic Fallback: capture any active Wine window
-    if [ $FOCUSED -eq 0 ]; then
-      if swaymsg '[app_id=".*\.exe"] fullscreen enable' >/dev/null 2>&1; then
-        swaymsg '[app_id=".*\.exe"] focus' >/dev/null 2>&1
-        echo "[Sway] Focused generic Wine window at attempt $i"
-        FOCUSED=1
-      elif swaymsg '[class="Wine"] fullscreen enable' >/dev/null 2>&1; then
-        swaymsg '[class="Wine"] focus' >/dev/null 2>&1
-        echo "[Sway] Focused Wine class window at attempt $i"
-        FOCUSED=1
+  ) &
+  SWAY_FOCUS_PID=$!
+
+  # --- Attach gptokeyb virtual keyboard to seat0 (otherwise it lands on the touch fallback seat and Wine gets no key events) ---
+  (
+    for i in $(seq 1 30); do
+      sleep 0.5
+      if swaymsg -t get_inputs 2>/dev/null | grep -q 'Fake_Keyboard'; then
+        swaymsg seat seat0 attach "4660:22136:Fake_Keyboard" >/dev/null 2>&1
+        break
       fi
-    fi
-
-    [ $FOCUSED -eq 1 ] && break
-  done
-) &
-
-# --- Attach gptokeyb virtual keyboard to seat0 (otherwise it lands on the touch fallback seat and Wine gets no key events) ---
-(
-  for i in $(seq 1 30); do
-    sleep 0.5
-    if swaymsg -t get_inputs 2>/dev/null | grep -q 'Fake_Keyboard'; then
-      swaymsg seat seat0 attach "4660:22136:Fake_Keyboard" >/dev/null 2>&1
-      break
-    fi
-  done
-) &
+    done
+  ) &
+  GPTOKEYB_SEAT_PID=$!
+fi
 
 # --- Game Launch ---
 echo "[INFO] Switching to game directory: $GAMEDIR/game"

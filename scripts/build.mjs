@@ -13,6 +13,8 @@ const PORTS_DIR = path.join(ROOT_DIR, 'ports');
 const pkgPath = path.join(ROOT_DIR, 'package.json');
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
+const LF_EXTENSIONS = new Set(['.sh', '.conf', '.gptk']);
+
 function copyRecursiveSync(src, dest) {
   const exists = fs.existsSync(src);
   const stats = exists && fs.statSync(src);
@@ -24,7 +26,12 @@ function copyRecursiveSync(src, dest) {
     });
   } else {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(src, dest);
+    if (LF_EXTENSIONS.has(path.extname(src))) {
+      const content = fs.readFileSync(src, 'utf8').replace(/\r\n/g, '\n');
+      fs.writeFileSync(dest, content, 'utf8');
+    } else {
+      fs.copyFileSync(src, dest);
+    }
   }
 }
 
@@ -77,7 +84,7 @@ const releaseZipPath = path.join(DIST_DIR, releaseZipName);
 const genericZipPath = path.join(DIST_DIR, genericZipName);
 
 try {
-  // Try using system zip utility
+  // Try using system zip utility (preserves Unix executable permissions on Linux/macOS)
   const zipCmd = `zip -r -q "${releaseZipName}" ${zipFilesToInclude.join(' ')}`;
   execSync(zipCmd, { cwd: DIST_DIR, stdio: 'inherit' });
   fs.copyFileSync(releaseZipPath, genericZipPath);
@@ -86,7 +93,23 @@ try {
   console.log(`  • Created ${releaseZipName} (${(stats.size / 1024).toFixed(1)} KB)`);
   console.log(`  • Created ${genericZipName} (${(stats.size / 1024).toFixed(1)} KB)`);
 } catch (err) {
-  console.warn(`[WARN] System zip utility unavailable or failed: ${err.message}. Release zip skipped.`);
+  if (process.platform === 'win32') {
+    try {
+      const pathsArg = zipFilesToInclude.map((f) => `'${f}'`).join(', ');
+      execSync(
+        `powershell -NoProfile -Command "Compress-Archive -Path ${pathsArg} -DestinationPath '${releaseZipName}' -Force"`,
+        { cwd: DIST_DIR, stdio: 'inherit' }
+      );
+      fs.copyFileSync(releaseZipPath, genericZipPath);
+      const stats = fs.statSync(releaseZipPath);
+      console.log(`  • Created ${releaseZipName} via PowerShell (${(stats.size / 1024).toFixed(1)} KB)`);
+      console.log(`  • Created ${genericZipName} via PowerShell (${(stats.size / 1024).toFixed(1)} KB)`);
+    } catch (psErr) {
+      console.warn(`[WARN] Zip creation failed: ${psErr.message}. Release zip skipped.`);
+    }
+  } else {
+    console.warn(`[WARN] System zip utility unavailable or failed: ${err.message}. Release zip skipped.`);
+  }
 }
 
 console.log('\n[SUCCESS] Eruwine Framework build completed successfully!');

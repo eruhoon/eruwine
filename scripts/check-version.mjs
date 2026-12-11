@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
 
 /**
@@ -84,8 +86,24 @@ export function evaluateVersionBump(currentTag, allTags = []) {
   };
 }
 
+/**
+ * Verifies that a release tag matches package.json version.
+ * @param {string} tag
+ * @param {string} pkgVersion
+ * @returns {{ matches: boolean, normalizedTag: string, pkgVersion: string }}
+ */
+export function checkPackageVersionMatch(tag, pkgVersion) {
+  const normalizedTag = (tag || '').trim().replace(/^refs\/tags\//, '').replace(/^v/, '');
+  return {
+    matches: normalizedTag === (pkgVersion || '').trim(),
+    normalizedTag,
+    pkgVersion: (pkgVersion || '').trim(),
+  };
+}
+
 // CLI Execution entry point
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/'))) {
+const __filename = fileURLToPath(import.meta.url);
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const tagArg = process.argv[2] || process.env.TAG_NAME || process.env.GITHUB_REF_NAME || '';
   
   let gitTags = [];
@@ -98,6 +116,18 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '
 
   console.log(`[check-version] Evaluating tag: "${tagArg}"`);
   const result = evaluateVersionBump(tagArg, gitTags);
+
+  if (result.shouldBuild) {
+    const pkgPath = path.resolve(path.dirname(__filename), '..', 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const versionMatch = checkPackageVersionMatch(tagArg, pkg.version);
+      if (!versionMatch.matches) {
+        console.error(`[check-version] ❌ Tag (${versionMatch.normalizedTag}) does not match package.json version (${versionMatch.pkgVersion}).`);
+        process.exit(1);
+      }
+    }
+  }
 
   console.log(`[check-version] Result: ${result.shouldBuild ? '✅ ALLOW' : '⏭️ SKIP'}`);
   console.log(`[check-version] Reason: ${result.reason}`);
